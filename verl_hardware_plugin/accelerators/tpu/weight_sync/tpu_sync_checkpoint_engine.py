@@ -429,6 +429,27 @@ class TPUSyncCheckpointEngine(CheckpointEngine):
 
         # Trainer sends pure canonical un-fused model weights directly
         unfused_weights = {k: _unwrap_tensor(v) for k, v in named_weights}
+        # [wenjung scan-trainer patch] Under TorchTitan scan over layers, state_dict() returns per-layer views onto
+        # rows of the layer_stacks tensors; tpu-sync raw transfer needs a full view of the storage
+        # ("Tensor's leading (block) dimension does not match its base storage buffer"). Give such views their own
+        # storage. VERL_TPU_SYNC_CLONE_VIEWS=0 disables, =all clones every tensor.
+        _clone_mode = os.environ.get("VERL_TPU_SYNC_CLONE_VIEWS", "1").strip().lower()
+        if _clone_mode not in ("0", "false", "no"):
+            def _needs_own_storage(t):
+                if _clone_mode == "all":
+                    return True
+                try:
+                    return t.storage_offset() != 0 or t.untyped_storage().nbytes() != t.numel() * t.element_size()
+                except Exception:
+                    return True
+            _n_cloned = 0
+            for _k in list(unfused_weights):
+                _t = unfused_weights[_k]
+                if isinstance(_t, torch.Tensor) and _needs_own_storage(_t):
+                    unfused_weights[_k] = _t.clone(memory_format=torch.contiguous_format)
+                    _n_cloned += 1
+            if _n_cloned:
+                logger.info(f"Trainer Rank {self.rank}: cloned {_n_cloned} view tensors for tpu-sync raw transfer")
 
         sorted_weights = sorted(unfused_weights.items(), key=lambda x: x[0])
         valid_weights = validate_and_sanitize_tensors(sorted_weights, device=torch.device(TPU_SYNC_DEVICE))
