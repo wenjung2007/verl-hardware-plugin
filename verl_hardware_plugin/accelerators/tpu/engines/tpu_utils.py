@@ -1066,7 +1066,7 @@ def first_unpaddable_tensordict_entry(td: TensorDict, prefix: str = "") -> Optio
         return (prefix.rstrip(".") or "<root>", "0-D TensorDict")
     for key, value in td.items():
         path = f"{prefix}{key}"
-        if isinstance(value, (NonTensorData, NonTensorStack)):
+        if isinstance(value, NonTensorData | NonTensorStack):
             continue
         if isinstance(value, TensorDict):
             bad = first_unpaddable_tensordict_entry(value, prefix=f"{path}.")
@@ -1166,11 +1166,9 @@ def _wrap_routed_experts_on_edp_mesh(model: nn.Module, *, parallel_dims: Any, tr
         return
     from torch.distributed.fsdp import MixedPrecisionPolicy
     from torchtitan.config import TORCH_DTYPE_MAP
-    from torchtitan.distributed.utils import get_spmd_backend
     from torchtitan.experiments.graph_trainer.simple_fsdp import data_parallel
     from torchtitan.models.common.moe import MoE
 
-    use_spmd_types = get_spmd_backend() == "spmd_types"
     if parallel_dims.dp_replicate_enabled:
         dp_mode = "hybrid_shard" if (parallel_dims.dp_shard_enabled or parallel_dims.cp_enabled) else "replicate"
         edp_mesh_names = ["dp_replicate", "efsdp"]
@@ -1185,7 +1183,7 @@ def _wrap_routed_experts_on_edp_mesh(model: nn.Module, *, parallel_dims: Any, tr
         param_dtype=TORCH_DTYPE_MAP[training.mixed_precision_param],
         reduce_dtype=TORCH_DTYPE_MAP[training.mixed_precision_reduce],
     )
-    non_dp_mesh = parallel_dims.get_optional_mesh("ep") if use_spmd_types else None
+    non_dp_mesh = parallel_dims.get_optional_mesh("ep")  # TorchTitan always runs spmd_types
 
     for module_fqn, moe in model.named_modules():
         if not isinstance(moe, MoE):
@@ -1218,12 +1216,12 @@ def _wrap_routed_experts_on_edp_mesh(model: nn.Module, *, parallel_dims: Any, tr
 
 
 def _relax_non_static_ep_moe_compile(model: nn.Module, *, parallel_dims: Any, compile_config: Any) -> None:
-    """Use ``fullgraph=False`` on compiled MoE blocks whose EP dispatcher performs host split syncs.
+    """Use ``fullgraph=False`` on compiled MoE blocks under expert parallelism.
 
-    Without ``TpuQwen35TokenDispatcher`` (google-pytorch/torchtitan#6), ``AllToAllTokenDispatcher`` /
-    ``TpuAllToAllTokenDispatcher`` call ``.to("cpu")`` and ``.tolist()`` in ``_sync_token_count_exchange`` under
-    ``ep_enabled``, which raises a Dynamo graph-break error when ``apply_compile`` compiles the block with
-    ``fullgraph=True``.
+    torchtitan's EP token dispatchers do not trace with ``fullgraph=True`` under the engine's per-block
+    ``torch.compile``: upstream's ``AllToAllTokenDispatcher`` syncs token counts to the host (``.tolist()``), and
+    ``TpuAllToAllTokenDispatcher`` checks ``get_proxy_mode()`` (Dynamo: ``Unsupported _TorchDispatchModeKey``). Graph
+    mode traces them with TpuGraphTrainer instead.
     """
     if not getattr(parallel_dims, "ep_enabled", False) or not getattr(compile_config, "enable", False):
         return
@@ -1231,18 +1229,11 @@ def _relax_non_static_ep_moe_compile(model: nn.Module, *, parallel_dims: Any, co
     if layers is None:
         return
     backend = getattr(compile_config, "backend", "tpu")
-    _static_dispatchers = ("TpuQwen35TokenDispatcher", "TpuRaggedEPTokenDispatcher")
     for _, block in layers.named_children():
         if getattr(block, "_compiled_call_impl", None) is None:
             continue
-        needs_graph_break = any(
-            getattr(m, "token_dispatcher", None) is not None
-            and not any(c.__name__ in _static_dispatchers for c in type(m.token_dispatcher).__mro__)
-            for m in block.modules()
-        )
-        if needs_graph_break:
+        if any(getattr(m, "token_dispatcher", None) is not None for m in block.modules()):
             block.compile(backend=backend, fullgraph=False)
-            block._tpu_compile_relaxed = True  # type: ignore[attr-defined]
 
 
 def get_tpu_simple_fsdp_parallelize_fn(torchtitan_name: str) -> Callable[..., nn.Module]:
@@ -1492,7 +1483,9 @@ def _tpu_attention(inner: torch.nn.Module, use_splash: bool, local_window_size: 
     if not use_splash:
         return reference
     splash_cls = precision_splash_attention_cls(_splash_attention_cls())
-    if has_64mib_scoped_vmem() and _splash_accepts_block_kwargs(splash_cls):
+    max_blk_env = int(os.environ.get("TT_SPLASH_MAX_BLOCK", "0") or 0)
+    use_tk_env = os.environ.get("TT_SPLASH_USE_TOKAMAX", "0") == "1"
+    if has_64mib_scoped_vmem() and _splash_accepts_block_kwargs(splash_cls) and max_blk_env <= 1024 and not use_tk_env:
         return _get_splash_1024_auto_cls(splash_cls)(
             is_causal=True,
             local_window_size=local_window_size,
@@ -1551,6 +1544,153 @@ def row_slot_permutation(cu_seqlens: torch.Tensor, padded_len: int, slot_len: in
     contig_src = torch.empty_like(slot_src)
     contig_src[slot_src] = torch.arange(padded_len)
     return slot_src, contig_src
+
+
+def _ffd_pack_indices(items_with_len: list[tuple[int, int]], bin_cap: int) -> list[list[int]]:
+    bins: list[list[int]] = []
+    used: list[int] = []
+    for idx, ln in sorted(items_with_len, key=lambda kv: -kv[1]):
+        placed = False
+        for b in range(len(bins)):
+            if used[b] + ln <= bin_cap:
+                bins[b].append(idx)
+                used[b] += ln
+                placed = True
+                break
+        if not placed:
+            bins.append([idx])
+            used.append(ln)
+    return bins
+
+
+def bin_slot_permutation(
+    cu_seqlens: torch.Tensor, padded_len: int, bin_len: int
+) -> tuple[torch.Tensor, torch.Tensor, list[tuple[int, int]]]:
+    """First-Fit Decreasing multi-sequence packing into ``padded_len // bin_len`` bins of ``bin_len`` tokens."""
+    offsets = cu_seqlens.tolist()
+    lengths = [b - a for a, b in zip(offsets[:-1], offsets[1:], strict=True)]
+    num_bins = padded_len // bin_len
+    if padded_len % bin_len or max(lengths, default=0) > bin_len:
+        raise ValueError(f"bin_slot_len={bin_len}: sequences {lengths} exceed bin_len in {padded_len}")
+    bin_used = [0] * num_bins
+    placed: list[tuple[int, int, int]] = []
+    ffd_ok = True
+    for i in sorted(range(len(lengths)), key=lambda k: -lengths[k]):
+        length = lengths[i]
+        b_idx = next((b for b in range(num_bins) if bin_used[b] + length <= bin_len), -1)
+        if b_idx < 0:
+            ffd_ok = False
+            break
+        placed.append((i, b_idx, bin_used[b_idx]))
+        bin_used[b_idx] += length
+    if not ffd_ok:
+        # Monotonic power-of-2 sub-bin pairing fallback: if sequences fit 2^k * num_bins smaller bins, pair them.
+        sub_len = bin_len // 2
+        recovered = False
+        while sub_len >= 1024 and padded_len % sub_len == 0:
+            if max(lengths, default=0) <= sub_len:
+                sub_bins = _ffd_pack_indices([(i, lengths[i]) for i in range(len(lengths))], sub_len)
+                ratio = bin_len // sub_len
+                if len(sub_bins) <= num_bins * ratio:
+                    bin_used = [0] * num_bins
+                    placed = []
+                    for sb_idx, sb_items in enumerate(sub_bins):
+                        b_idx = sb_idx // ratio
+                        for i in sb_items:
+                            placed.append((i, b_idx, bin_used[b_idx]))
+                            bin_used[b_idx] += lengths[i]
+                    recovered = True
+                    break
+            sub_len //= 2
+        if not recovered:
+            raise ValueError(f"bin_slot_len={bin_len}: sequences {lengths} need > {num_bins} bins")
+    slot_src = torch.full((padded_len,), -1, dtype=torch.int64)
+    for i, b_idx, off in placed:
+        start, length = offsets[i], lengths[i]
+        dst = b_idx * bin_len + off
+        slot_src[dst : dst + length] = torch.arange(start, start + length)
+    slot_src[slot_src < 0] = torch.arange(offsets[-1] if offsets else 0, padded_len)
+    contig_src = torch.empty_like(slot_src)
+    contig_src[slot_src] = torch.arange(padded_len)
+    tail_ranges = [(b * bin_len + bin_used[b], (b + 1) * bin_len) for b in range(num_bins) if bin_used[b] < bin_len]
+    return slot_src, contig_src, tail_ranges
+
+
+def _ffd_bins(lengths: list[int], bin_len: int, align: int, max_segments: int) -> list[list[int]]:
+    """FFD bins of ``lengths``: verl's ``ffd_pack_bins`` (the global packing planner's cost), else the same loop."""
+    try:
+        from verl.utils.global_pack import ffd_pack_bins
+    except ImportError:  # verl without global packing: plain FFD (align/max_segments only matter with it)
+        return _ffd_pack_indices(list(enumerate(lengths)), bin_len)
+    return ffd_pack_bins(lengths, bin_len, align=align, max_segments=max_segments)
+
+
+def pack_micro_batches_into_bins(
+    data: TensorDict, dp_group: Any, bin_len: int, num_bins: int, align: int = 1, max_segments: int = 0
+) -> tuple[list[TensorDict], list[list[int]]]:
+    """Packs ``data`` into micro-batches that each provably fit ``num_bins`` bins of ``bin_len`` tokens.
+
+    First-fit decreasing over this rank's sequences, budgeting each at its ``align``-rounded length with at most
+    ``max_segments`` sequences per bin (``0``: no cap). With ``VERL_TPU_GLOBAL_PACK=1`` the controller already chose
+    each rank's sequences (``verl.utils.global_pack``) with this same FFD as the cost, so the bin count here is the
+    planned one and every rank needs (about) the same number of micro-batches.
+    """
+    input_ids = data["input_ids"]
+    lengths = [int(x) for x in input_ids.offsets().diff().tolist()]
+    bins = _ffd_bins(lengths, bin_len, align, max_segments)
+    mb_indices: list[list[int]] = []
+    for start_b in range(0, len(bins), num_bins):
+        merged = [idx for b_list in bins[start_b : start_b + num_bins] for idx in b_list]
+        mb_indices.append(sorted(merged))
+    if not mb_indices:
+        mb_indices = [list(range(len(lengths)))]
+    if dp_group is not None and torch.distributed.is_initialized() and torch.distributed.get_world_size(dp_group) > 1:
+        t_cnt = torch.tensor([len(mb_indices)], dtype=torch.int64)
+        torch.distributed.all_reduce(t_cnt, op=torch.distributed.ReduceOp.MAX, group=dp_group)
+        target_mbs = int(t_cnt.item())
+        while len(mb_indices) < target_mbs:
+            split_pos = max(range(len(mb_indices)), key=lambda k: len(mb_indices[k]))
+            if len(mb_indices[split_pos]) <= 1:
+                break
+            popped = mb_indices[split_pos].pop()
+            mb_indices.append([popped])
+    mbs = [tu.index_select_tensor_dict(data, idxs) for idxs in mb_indices]
+    return mbs, mb_indices
+
+
+def log_micro_batch_fill(
+    data: TensorDict, num_micro_batches: int, static_len: int, dp_group: Any, tag: str = "", global_pack: bool = False
+) -> Optional[float]:
+    """Logs one line on global rank 0: micro-batches per rank and the real-token fill of the static rows.
+
+    ``fill = real tokens of the whole DP mini-batch / (dp * micro-batches * static_len)``. The global token count comes
+    from the ``global_token_num`` the actor worker all-gathers for every mini-batch; without it (forward-only passes)
+    one CPU all-reduce over ``dp_group`` sums the ranks' tokens. Returns the fill ratio (``None`` without a row length).
+    """
+    if static_len <= 0 or not getattr(data["input_ids"], "is_nested", False):
+        return None
+    dist_on = dp_group is not None and torch.distributed.is_initialized()
+    dp_size = torch.distributed.get_world_size(dp_group) if dist_on else 1
+    local_tokens = int(data["input_ids"].offsets()[-1])
+    global_lengths = tu.get_non_tensor_data(data=data, key="global_token_num", default=None)
+    global_lengths = getattr(global_lengths, "data", global_lengths)
+    if isinstance(global_lengths, list | tuple) and global_lengths:
+        global_tokens = int(sum(int(x) for x in global_lengths))
+    elif dist_on and dp_size > 1:
+        t_tok = torch.tensor([local_tokens], dtype=torch.int64)
+        torch.distributed.all_reduce(t_tok, op=torch.distributed.ReduceOp.SUM, group=dp_group)
+        global_tokens = int(t_tok.item())
+    else:
+        global_tokens = local_tokens
+    rows = dp_size * max(1, int(num_micro_batches))
+    fill = global_tokens / (rows * static_len)
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        print(
+            f"[tpu_pack] {tag} global_pack={int(global_pack)} micro_batches/rank={num_micro_batches} "
+            f"dp={dp_size} seqs/rank0={len(data)} real_tokens={global_tokens} row_len={static_len} fill={fill:.3f}",
+            flush=True,
+        )
+    return fill
 
 
 def install_tpu_attention(modules: Any, use_splash: bool) -> int:
@@ -1650,7 +1790,7 @@ def pad_packed_inputs_for_tpu(
     """Bucket-pad packed (nested) 1D sequences on CPU before the H2D copy.
 
     Pad tokens get position 0, so the attention treats each one as its own document (it only attends to itself).
-    Under expert parallelism (``TpuQwen35TokenDispatcher``), repeating token 0 sends every pad slot to the same 8
+    Under expert parallelism, repeating token 0 sends every pad slot to the same 8
     experts, and cycling the micro-batch's own tokens concentrates pad traffic onto the same domain/math experts as
     real tokens; striding across ``vocab_size`` disperses pad slots across the full vocabulary and expert set.
     Returns ``(input_ids, position_ids, labels, orig_seq_len)``.
